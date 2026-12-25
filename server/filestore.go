@@ -13948,22 +13948,23 @@ func deleteBlockContentsEqual(a, b DeleteBlock) bool {
 ////////////////////////////////////////////////////////////////////////////////
 
 type consumerFileStore struct {
-	mu      sync.Mutex
-	fs      *fileStore
-	cfg     *FileConsumerInfo
-	prf     keyGen
-	aek     cipher.AEAD
-	name    string
-	odir    string
-	ifn     string
-	hh      *highwayhash.Digest64
-	state   ConsumerState
-	fch     chan struct{}
-	qch     chan struct{}
-	fdch    chan struct{}
-	writing bool
-	dirty   bool
-	closed  bool
+	mu        sync.Mutex
+	fs        *fileStore
+	cfg       *FileConsumerInfo
+	prf       keyGen
+	aek       cipher.AEAD
+	name      string
+	odir      string
+	ifn       string
+	hh        *highwayhash.Digest64
+	state     ConsumerState
+	fch       chan struct{}
+	qch       chan struct{}
+	fdch      chan struct{}
+	writing   bool
+	writeDone chan struct{} // Closed when the in-flight write finishes (guarded by mu).
+	dirty     bool
+	closed    bool
 }
 
 func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *ConsumerConfig) (ConsumerStore, error) {
@@ -14623,6 +14624,10 @@ func (o *consumerFileStore) writeStateLocked(buf []byte, current bool) error {
 		o.dirty = true
 	}
 	o.writing = false
+	if o.writeDone != nil {
+		close(o.writeDone)
+		o.writeDone = nil
+	}
 	return err
 }
 
@@ -14990,7 +14995,24 @@ func (o *consumerFileStore) delete(streamDeleted bool) error {
 	o.odir = _EMPTY_
 	o.closed = true
 	fs := o.fs
+	fdch := o.fdch
+	var writeDone chan struct{}
+	if o.writing {
+		if o.writeDone == nil {
+			o.writeDone = make(chan struct{})
+		}
+		writeDone = o.writeDone
+	}
 	o.mu.Unlock()
+
+	// Wait for the flusher to exit and any in-flight state write to finish before
+	// removing the directory so stale writes cannot land afterwards.
+	if fdch != nil {
+		<-fdch
+	}
+	if writeDone != nil {
+		<-writeDone
+	}
 
 	// If our stream was not deleted this will remove the directories.
 	if odir != _EMPTY_ && !streamDeleted {

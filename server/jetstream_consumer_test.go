@@ -15903,3 +15903,323 @@ func TestJetStreamConsumerPushDidNotDeliverNoRequeue(t *testing.T) {
 	natsFlush(t, nc)
 	requireNotRequeued(o)
 }
+
+// https://github.com/nats-io/nats-server/issues/8793
+func TestJetStreamConsumerDeleteRecreateRace(t *testing.T) {
+	opts := &Options{
+		JetStream:  true,
+		StoreDir:   t.TempDir(),
+		DontListen: true,
+		NoLog:      true,
+		NoSigs:     true,
+	}
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	nc, err := nats.Connect("", nats.InProcessServer(s))
+	require_NoError(t, err)
+	defer nc.Close()
+
+	js, err := nc.JetStream(nats.MaxWait(5 * time.Second))
+	require_NoError(t, err)
+
+	_, err = js.AddStream(&nats.StreamConfig{
+		Name:      "TEST",
+		Subjects:  []string{"foo"},
+		Storage:   nats.FileStorage,
+		Retention: nats.InterestPolicy,
+	})
+	require_NoError(t, err)
+
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	require_NotNil(t, mset)
+
+	// Another consumer that never acks keeps message interest on the stream so
+	// interest retention keeps FirstSeq at 1 across consumer recreations.
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+		Durable:       "DURKEEP",
+		AckPolicy:     nats.AckExplicitPolicy,
+		DeliverPolicy: nats.DeliverAllPolicy,
+	})
+	require_NoError(t, err)
+
+	dcfg := &ConsumerConfig{
+		Durable:       "DUR1",
+		AckPolicy:     AckExplicit,
+		DeliverPolicy: DeliverAll,
+	}
+	o, err := mset.addConsumer(dcfg)
+	require_NoError(t, err)
+
+	for i := 0; i < 10; i++ {
+		_, err := js.Publish("foo", []byte("hello"))
+		require_NoError(t, err)
+	}
+
+	sub, err := js.PullSubscribe("foo", "DUR1", nats.AckExplicit())
+	require_NoError(t, err)
+	defer sub.Unsubscribe()
+
+	for i := 0; i < 20; i++ {
+		// Advance DUR1 so its store holds non-zero Delivered and AckFloor before deletion.
+		msgs, err := sub.Fetch(2, nats.MaxWait(5*time.Second))
+		require_NoError(t, err)
+		require_Len(t, len(msgs), 2)
+		for _, m := range msgs {
+			require_NoError(t, m.AckSync())
+		}
+		oinfo := o.info()
+		require_NotNil(t, oinfo)
+		require_True(t, oinfo.Delivered.Stream > 0 && oinfo.AckFloor.Stream > 0)
+
+		var (
+			delErr error
+			addErr error
+			added  *consumer
+			wg     sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			delErr = mset.deleteConsumer(o)
+		}()
+		go func() {
+			defer wg.Done()
+			for {
+				cfgCopy := *dcfg
+				o2, err := mset.addConsumer(&cfgCopy)
+				if err != nil {
+					// Found o just as it was being closed by the concurrent delete; retry.
+					if IsNatsErr(err, JSConsumerDoesNotExist) {
+						runtime.Gosched()
+						continue
+					}
+					addErr = err
+					return
+				}
+				// Only accept a new consumer instance created after o was removed.
+				if o2 != o {
+					added = o2
+					return
+				}
+				runtime.Gosched()
+			}
+		}()
+
+		wgCh := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(wgCh)
+		}()
+		select {
+		case <-wgCh:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for concurrent DeleteConsumer/AddConsumer")
+		}
+		require_NoError(t, delErr)
+		require_NoError(t, addErr)
+		require_NotNil(t, added)
+
+		// A recreated consumer must start with clean state and no store-path errors.
+		info := added.info()
+		require_NotNil(t, info)
+		require_Equal(t, info.Delivered.Stream, uint64(0))
+		require_Equal(t, info.AckFloor.Stream, uint64(0))
+		o = added
+	}
+}
+
+// https://github.com/nats-io/nats-server/issues/8793
+func TestJetStreamConsumerDeleteWaitsForInflightStoreWrite(t *testing.T) {
+	opts := &Options{
+		JetStream:  true,
+		StoreDir:   t.TempDir(),
+		DontListen: true,
+		NoLog:      true,
+		NoSigs:     true,
+	}
+	s := RunServer(opts)
+	defer s.Shutdown()
+
+	nc, err := nats.Connect("", nats.InProcessServer(s))
+	require_NoError(t, err)
+	defer nc.Close()
+
+	js, err := nc.JetStream(nats.MaxWait(5 * time.Second))
+	require_NoError(t, err)
+
+	_, err = js.AddStream(&nats.StreamConfig{
+		Name:      "TEST",
+		Subjects:  []string{"foo"},
+		Storage:   nats.FileStorage,
+		Retention: nats.InterestPolicy,
+	})
+	require_NoError(t, err)
+
+	mset, err := s.globalAccount().lookupStream("TEST")
+	require_NoError(t, err)
+	require_NotNil(t, mset)
+
+	// Another consumer that never acks keeps stream interest so FirstSeq stays 1.
+	_, err = js.AddConsumer("TEST", &nats.ConsumerConfig{
+		Durable:       "DURKEEP",
+		AckPolicy:     nats.AckExplicitPolicy,
+		DeliverPolicy: nats.DeliverAllPolicy,
+	})
+	require_NoError(t, err)
+
+	dcfg := &ConsumerConfig{
+		Durable:       "DUR1",
+		AckPolicy:     AckExplicit,
+		DeliverPolicy: DeliverAll,
+	}
+	o, err := mset.addConsumer(dcfg)
+	require_NoError(t, err)
+
+	for i := 0; i < 10; i++ {
+		_, err := js.Publish("foo", []byte("hello"))
+		require_NoError(t, err)
+	}
+	sub, err := js.PullSubscribe("foo", "DUR1", nats.AckExplicit())
+	require_NoError(t, err)
+	defer sub.Unsubscribe()
+
+	msgs, err := sub.Fetch(2, nats.MaxWait(5*time.Second))
+	require_NoError(t, err)
+	require_Len(t, len(msgs), 2)
+	for _, m := range msgs {
+		require_NoError(t, m.AckSync())
+	}
+	oinfo := o.info()
+	require_NotNil(t, oinfo)
+	require_True(t, oinfo.Delivered.Stream > 0 && oinfo.AckFloor.Stream > 0)
+
+	// Simulate an in-flight state write that has released cfs.mu and is still writing to disk.
+	cfs := o.store.(*consumerFileStore)
+	var (
+		staleBuf []byte
+		ifn      string
+	)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		cfs.mu.Lock()
+		if !cfs.writing {
+			var err error
+			staleBuf, err = cfs.encodeState()
+			cfs.writing = true
+			ifn = cfs.ifn
+			cfs.mu.Unlock()
+			require_NoError(t, err)
+			break
+		}
+		cfs.mu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for idle consumer store writer")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	type addResult struct {
+		o   *consumer
+		err error
+	}
+	delCh := make(chan error, 1)
+	addCh := make(chan addResult, 1)
+	go func() {
+		delCh <- mset.deleteConsumer(o)
+	}()
+	go func() {
+		for {
+			cfgCopy := *dcfg
+			o2, err := mset.addConsumer(&cfgCopy)
+			if err != nil {
+				if IsNatsErr(err, JSConsumerDoesNotExist) {
+					runtime.Gosched()
+					continue
+				}
+				addCh <- addResult{err: err}
+				return
+			}
+			if o2 != o {
+				addCh <- addResult{o: o2}
+				return
+			}
+			runtime.Gosched()
+		}
+	}()
+
+	// Wait until delete() has marked the store closed and lazily created writeDone.
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		cfs.mu.Lock()
+		closed := cfs.closed && cfs.writeDone != nil
+		cfs.mu.Unlock()
+		if closed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for consumer store close and lazy writeDone creation")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Neither delete nor add may complete while the in-flight write is still running.
+	timer := time.NewTimer(50 * time.Millisecond)
+	select {
+	case err := <-delCh:
+		timer.Stop()
+		t.Fatalf("deleteConsumer completed before in-flight write finished: %v", err)
+	case res := <-addCh:
+		timer.Stop()
+		t.Fatalf("addConsumer completed before in-flight write finished: %v", res.err)
+	case <-timer.C:
+	}
+
+	// Complete the in-flight write with the stale state, then finish it like writeStateLocked.
+	require_NoError(t, cfs.fs.writeFileWithOptionalSync(ifn, staleBuf, defaultFilePerms))
+	cfs.mu.Lock()
+	cfs.writing = false
+	if cfs.writeDone != nil {
+		close(cfs.writeDone)
+		cfs.writeDone = nil
+	}
+	cfs.mu.Unlock()
+
+	var delErr error
+	select {
+	case delErr = <-delCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for deleteConsumer after write completed")
+	}
+	require_NoError(t, delErr)
+
+	var res addResult
+	select {
+	case res = <-addCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for addConsumer after write completed")
+	}
+	require_NoError(t, res.err)
+	added := res.o
+	require_NotNil(t, added)
+
+	// Flusher must have exited and closed fdch.
+	select {
+	case <-cfs.fdch:
+	case <-time.After(time.Second):
+		t.Fatal("consumer store flusher did not exit")
+	}
+
+	// Recreated consumer must be clean in memory and in its on-disk state file.
+	info := added.info()
+	require_NotNil(t, info)
+	require_Equal(t, info.Delivered.Stream, uint64(0))
+	require_Equal(t, info.AckFloor.Stream, uint64(0))
+
+	st, err := added.store.State()
+	require_NoError(t, err)
+	require_NotNil(t, st)
+	require_Equal(t, st.Delivered.Stream, uint64(0))
+	require_Equal(t, st.AckFloor.Stream, uint64(0))
+}

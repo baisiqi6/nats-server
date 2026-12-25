@@ -1142,6 +1142,31 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 	} else if config.Name != _EMPTY_ {
 		cName = config.Name
 	}
+	waitName := cName
+	if waitName == _EMPTY_ {
+		waitName = oname
+	}
+	if waitName != _EMPTY_ {
+		// Wait for any in-flight deletion of a consumer with the same name to finish its
+		// cleanup (including store removal) before looking up or recreating it.
+		for {
+			done, ok := mset.deletingConsumers[waitName]
+			if !ok {
+				break
+			}
+			mset.mu.Unlock()
+			<-done
+			if mset.closed.Load() {
+				return nil, NewJSStreamInvalidError()
+			}
+			mset.mu.Lock()
+			if mset.client == nil || mset.store == nil || mset.consumers == nil {
+				mset.mu.Unlock()
+				return nil, NewJSStreamInvalidError()
+			}
+			lseq = mset.lseq
+		}
+	}
 	if cName != _EMPTY_ {
 		if eo, ok := mset.consumers[cName]; ok {
 			if action == ActionCreate {
@@ -1298,7 +1323,9 @@ func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, ona
 			// Legacy ephemeral auto-generated.
 			for {
 				o.name = createConsumerName()
-				if _, ok := mset.consumers[o.name]; !ok {
+				_, ok := mset.consumers[o.name]
+				_, deleting := mset.deletingConsumers[o.name]
+				if !ok && !deleting {
 					break
 				}
 			}
@@ -7024,6 +7051,7 @@ func (o *consumer) stopWithFlags(dflag, sdflag, doSignal, advisory bool) error {
 	a := o.acc
 	store := o.store
 	mset := o.mset
+	name := o.name
 	o.mset = nil
 	o.active = false
 	o.unsubscribe(o.ackSubOld)
@@ -7084,9 +7112,26 @@ func (o *consumer) stopWithFlags(dflag, sdflag, doSignal, advisory bool) error {
 	var rp RetentionPolicy
 	if mset != nil {
 		mset.mu.Lock()
+		wasRegistered := mset.consumers[name] == o
 		mset.removeConsumer(o)
 		// No need for cfgMu's lock since mset.mu.Lock superseeds it.
 		rp = mset.cfg.Retention
+		if wasRegistered && dflag && !sdflag && name != _EMPTY_ {
+			if mset.deletingConsumers == nil {
+				mset.deletingConsumers = make(map[string]chan struct{})
+			}
+			done := make(chan struct{})
+			mset.deletingConsumers[name] = done
+			// Signal and clear only after interest cleanup, cluster cleanup and store deletion finish.
+			defer func() {
+				mset.mu.Lock()
+				if mset.deletingConsumers[name] == done {
+					delete(mset.deletingConsumers, name)
+				}
+				close(done)
+				mset.mu.Unlock()
+			}()
+		}
 		mset.mu.Unlock()
 	}
 

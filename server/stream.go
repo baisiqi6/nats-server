@@ -581,29 +581,30 @@ type stream struct {
 	tier  string
 	usage atomic.Pointer[jsaStorage]
 
-	pubAck    []byte                  // The template (prefix) to generate the pubAck responses for this stream quickly.
-	outq      *jsOutQ                 // Queue of *jsPubMsg for sending messages.
-	msgs      *ipQueue[*inMsg]        // Intra-process queue for the ingress of messages.
-	gets      *ipQueue[*directGetReq] // Intra-process queue for the direct get requests.
-	store     StreamStore             // The storage for this stream.
-	ackq      *ipQueue[uint64]        // Intra-process queue for acks.
-	lseq      uint64                  // The sequence number of the last message stored in the stream.
-	term      uint64                  // Raft term, used to determine if we are still the leader for the current term (if applicable, 0 otherwise).
-	lmsgId    string                  // The de-duplication message ID of the last message stored in the stream.
-	consumers map[string]*consumer    // The consumers for this stream.
-	cfg       StreamConfig            // The stream's config.
-	cfgMu     sync.RWMutex            // Config mutex used to solve some races with consumer code
-	created   time.Time               // Time the stream was created.
-	stype     StorageType             // The storage type.
-	ddMu      sync.Mutex              // Lock for dedupe state.
-	ddwin     time.Duration           // The dedupe window, mirrors cfg.Duplicates.
-	ddmap     map[string]*ddentry     // The dedupe map.
-	ddarr     []*ddentry              // The dedupe array.
-	ddindex   int                     // The dedupe index.
-	ddtmr     *time.Timer             // The dedupe timer.
-	qch       chan struct{}           // The quit channel.
-	mqch      chan struct{}           // The monitor's quit channel.
-	active    bool                    // Indicates that there are active internal subscriptions (for the subject filters)
+	pubAck            []byte                   // The template (prefix) to generate the pubAck responses for this stream quickly.
+	outq              *jsOutQ                  // Queue of *jsPubMsg for sending messages.
+	msgs              *ipQueue[*inMsg]         // Intra-process queue for the ingress of messages.
+	gets              *ipQueue[*directGetReq]  // Intra-process queue for the direct get requests.
+	store             StreamStore              // The storage for this stream.
+	ackq              *ipQueue[uint64]         // Intra-process queue for acks.
+	lseq              uint64                   // The sequence number of the last message stored in the stream.
+	term              uint64                   // Raft term, used to determine if we are still the leader for the current term (if applicable, 0 otherwise).
+	lmsgId            string                   // The de-duplication message ID of the last message stored in the stream.
+	consumers         map[string]*consumer     // The consumers for this stream.
+	deletingConsumers map[string]chan struct{} // Consumers being deleted, keyed by name; channel closed once deletion cleanup finishes (guarded by mu).
+	cfg               StreamConfig             // The stream's config.
+	cfgMu             sync.RWMutex             // Config mutex used to solve some races with consumer code
+	created           time.Time                // Time the stream was created.
+	stype             StorageType              // The storage type.
+	ddMu              sync.Mutex               // Lock for dedupe state.
+	ddwin             time.Duration            // The dedupe window, mirrors cfg.Duplicates.
+	ddmap             map[string]*ddentry      // The dedupe map.
+	ddarr             []*ddentry               // The dedupe array.
+	ddindex           int                      // The dedupe index.
+	ddtmr             *time.Timer              // The dedupe timer.
+	qch               chan struct{}            // The quit channel.
+	mqch              chan struct{}            // The monitor's quit channel.
+	active            bool                     // Indicates that there are active internal subscriptions (for the subject filters)
 	// and/or mirror/sources consumers are scheduled to be established or already started.
 	closed        atomic.Bool // Set to true when stop() is called on the stream.
 	cisrun        atomic.Bool // Indicates one checkInterestState is already running.
