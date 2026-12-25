@@ -2309,17 +2309,73 @@ func TestConfigReloadClusterName(t *testing.T) {
 
 func TestConfigReloadMaxSubsUnsupported(t *testing.T) {
 	s, _, conf := runReloadServerWithContent(t, []byte(`
-		port: -1
+		listen: "127.0.0.1:-1"
 		max_subs: 1
-		`))
+	`))
 	defer s.Shutdown()
 
-	if err := os.WriteFile(conf, []byte(`max_subs: 10`), 0666); err != nil {
-		t.Fatalf("Error writing config file: %v", err)
-	}
-	if err := s.Reload(); err == nil {
-		t.Fatal("Expected Reload to return an error")
-	}
+	reloadCfg := fmt.Sprintf(`
+		listen: "127.0.0.1:%d"
+		max_subs: 10
+	`, s.Addr().(*net.TCPAddr).Port)
+	require_NoError(t, os.WriteFile(conf, []byte(reloadCfg), 0o600))
+	err := s.Reload()
+	require_Error(t, err, ErrConfigReloadNotSupported)
+	require_Contains(t, err.Error(), "MaxSubs")
+}
+
+func TestConfigReloadAccountMaxSubs(t *testing.T) {
+	confTmpl := `
+		listen: "127.0.0.1:%d"
+		accounts {
+			A {
+				users: [{user: "u", password: "p"}]
+				limits: {max_subs: %d}
+			}
+		}
+	`
+	s, _, conf := runReloadServerWithContent(t, []byte(fmt.Sprintf(confTmpl, -1, 2)))
+	defer s.Shutdown()
+
+	port := s.Addr().(*net.TCPAddr).Port
+	errCh := make(chan error, 4)
+	closedCh := make(chan struct{}, 1)
+	nc, err := nats.Connect(s.ClientURL(),
+		nats.UserInfo("u", "p"),
+		nats.NoReconnect(),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			errCh <- err
+		}),
+		nats.ClosedHandler(func(_ *nats.Conn) {
+			select {
+			case closedCh <- struct{}{}:
+			default:
+			}
+		}),
+	)
+	require_NoError(t, err)
+	defer nc.Close()
+
+	initialSubs := s.NumSubscriptions()
+	_, err = nc.SubscribeSync("s.1")
+	require_NoError(t, err)
+	_, err = nc.SubscribeSync("s.2")
+	require_NoError(t, err)
+	require_NoError(t, nc.Flush())
+	require_Equal(t, s.NumSubscriptions(), initialSubs+2)
+
+	reloadUpdateConfig(t, s, conf, fmt.Sprintf(confTmpl, port, 4))
+	_, err = nc.SubscribeSync("s.3")
+	require_NoError(t, err)
+	_, err = nc.SubscribeSync("s.4")
+	require_NoError(t, err)
+	require_NoError(t, nc.Flush())
+	require_Equal(t, s.NumSubscriptions(), initialSubs+4)
+
+	reloadUpdateConfig(t, s, conf, fmt.Sprintf(confTmpl, port, 2))
+	gotErr := require_ChanRead(t, errCh, 2*time.Second)
+	require_Contains(t, gotErr.Error(), "maximum subscriptions exceeded")
+	require_ChanRead(t, closedCh, 2*time.Second)
 }
 
 func TestConfigReloadClientAdvertise(t *testing.T) {
