@@ -479,7 +479,7 @@ func TestParseRoutedHeaderMsg(t *testing.T) {
 	}
 
 	// Clear snapshots
-	c.argBuf, c.msgBuf, c.state = nil, nil, OP_START
+	c.drop, c.argBuf, c.msgBuf, c.state = 0, nil, nil, OP_START
 
 	pub = []byte("HMSG $foo foo 3 8\r\nXXXhello\r")
 	err := c.parse(pub)
@@ -860,6 +860,114 @@ func TestParsePingAllowedAfterConnectForNonClients(t *testing.T) {
 
 			require_NoError(t, c.parse([]byte("PING\r\n")))
 			require_Equal(t, c.state, OP_START)
+		})
+	}
+}
+
+func TestParseArgCRConsistency(t *testing.T) {
+	tests := []struct {
+		name  string
+		state parserState
+		op    string
+		arg   string
+		tail  string
+		route bool
+	}{
+		{name: "HPUB_ARG", state: HPUB_ARG, op: "HPUB ", arg: "foo 0 0", tail: "\r\n"},
+		{name: "PUB_ARG", state: PUB_ARG, op: "PUB ", arg: "foo 0", tail: "\r\n"},
+		{name: "MSG_ARG", state: MSG_ARG, op: "RMSG ", arg: "$foo foo 0", tail: "\r\n", route: true},
+		{name: "HMSG_ARG", state: HMSG_ARG, op: "HMSG ", arg: "$foo foo 0 0", tail: "\r\n", route: true},
+		{name: "SUB_ARG", state: SUB_ARG, op: "SUB ", arg: "foo 1"},
+		{name: "UNSUB_ARG", state: UNSUB_ARG, op: "UNSUB ", arg: "12"},
+		{name: "ASUB_ARG", state: ASUB_ARG, op: "A+ ", arg: "foo 1", route: true},
+		{name: "AUSUB_ARG", state: AUSUB_ARG, op: "A- ", arg: "12", route: true},
+		{name: "CONNECT_ARG", state: CONNECT_ARG, op: "CONNECT ", arg: `{"verbose":false}`},
+		{name: "INFO_ARG", state: INFO_ARG, op: "INFO ", arg: `{}`},
+		{name: "MINUS_ERR_ARG", state: MINUS_ERR_ARG, op: "-ERR ", arg: "bad"},
+	}
+
+	type scenario struct {
+		name   string
+		pre    string
+		chunks [][]byte
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, lc := range []struct {
+				name    string
+				ending  string
+				wantErr bool
+			}{
+				{name: "crlf", ending: "\r\n"},
+				{name: "lf", ending: "\n"},
+				{name: "cr_byte", ending: "\rX\n", wantErr: true},
+				{name: "cr_cr", ending: "\r\r\n", wantErr: true},
+			} {
+				t.Run(lc.name, func(t *testing.T) {
+					body := tt.op + tt.arg
+					input := body + lc.ending + tt.tail
+					crIdx := len(body)
+
+					preLen := len(tt.arg) / 2
+					pre := tt.op + tt.arg[:preLen]
+					rest := tt.arg[preLen:] + lc.ending + tt.tail
+					restCR := len(tt.arg) - preLen
+
+					scenarios := []scenario{
+						{name: "split_before_cr", chunks: [][]byte{[]byte(input[:crIdx]), []byte(input[crIdx:])}},
+						{name: "split_after_cr", chunks: [][]byte{[]byte(input[:crIdx+1]), []byte(input[crIdx+1:])}},
+						{name: "pre_argbuf_single", pre: pre, chunks: [][]byte{[]byte(rest)}},
+						{name: "pre_argbuf_split_before_cr", pre: pre, chunks: [][]byte{[]byte(rest[:restCR]), []byte(rest[restCR:])}},
+						{name: "pre_argbuf_split_after_cr", pre: pre, chunks: [][]byte{[]byte(rest[:restCR+1]), []byte(rest[restCR+1:])}},
+					}
+
+					run := func(pre string, chunks [][]byte) (*client, error) {
+						var c *client
+						if tt.route {
+							c = dummyRouteClient()
+							c.route = &route{}
+						} else {
+							c = dummyClient()
+							c.headers = true
+						}
+						if pre != "" {
+							if err := c.parse([]byte(pre)); err != nil {
+								return c, err
+							}
+						}
+						var err error
+						for _, chunk := range chunks {
+							if len(chunk) == 0 {
+								continue
+							}
+							if err = c.parse(chunk); err != nil {
+								break
+							}
+						}
+						return c, err
+					}
+
+					base, baseErr := run("", [][]byte{[]byte(input)})
+					if lc.wantErr {
+						require_Error(t, baseErr)
+						require_Equal(t, base.state, tt.state)
+					} else {
+						require_NoError(t, baseErr)
+						require_Equal(t, base.state, OP_START)
+						require_Equal(t, base.drop, 0)
+					}
+
+					for _, s := range scenarios {
+						t.Run(s.name, func(t *testing.T) {
+							c, err := run(s.pre, s.chunks)
+							require_Equal(t, err != nil, baseErr != nil)
+							require_Equal(t, c.state, base.state)
+							require_Equal(t, c.drop, base.drop)
+						})
+					}
+				})
+			}
 		})
 	}
 }

@@ -298,6 +298,9 @@ func (c *client) parse(buf []byte) error {
 		case HPUB_ARG:
 			switch b {
 			case '\r':
+				if c.drop != 0 {
+					goto parseErr
+				}
 				c.drop = 1
 			case '\n':
 				var arg []byte
@@ -329,6 +332,9 @@ func (c *client) parse(buf []byte) error {
 					i = c.as + c.pa.size - LEN_CR_LF
 				}
 			default:
+				if c.drop != 0 {
+					goto parseErr
+				}
 				if c.argBuf != nil {
 					c.argBuf = append(c.argBuf, b)
 				}
@@ -366,6 +372,9 @@ func (c *client) parse(buf []byte) error {
 		case HMSG_ARG:
 			switch b {
 			case '\r':
+				if c.drop != 0 {
+					goto parseErr
+				}
 				c.drop = 1
 			case '\n':
 				var arg []byte
@@ -400,6 +409,9 @@ func (c *client) parse(buf []byte) error {
 				// buffer.
 				i = c.as + c.pa.size - LEN_CR_LF
 			default:
+				if c.drop != 0 {
+					goto parseErr
+				}
 				if c.argBuf != nil {
 					c.argBuf = append(c.argBuf, b)
 				}
@@ -441,6 +453,9 @@ func (c *client) parse(buf []byte) error {
 		case PUB_ARG:
 			switch b {
 			case '\r':
+				if c.drop != 0 {
+					goto parseErr
+				}
 				c.drop = 1
 			case '\n':
 				var arg []byte
@@ -468,6 +483,9 @@ func (c *client) parse(buf []byte) error {
 					i = c.as + c.pa.size - LEN_CR_LF
 				}
 			default:
+				if c.drop != 0 {
+					goto parseErr
+				}
 				if c.argBuf != nil {
 					c.argBuf = append(c.argBuf, b)
 				}
@@ -575,6 +593,9 @@ func (c *client) parse(buf []byte) error {
 		case ASUB_ARG:
 			switch b {
 			case '\r':
+				if c.drop != 0 {
+					goto parseErr
+				}
 				c.drop = 1
 			case '\n':
 				var arg []byte
@@ -595,6 +616,9 @@ func (c *client) parse(buf []byte) error {
 				}
 				c.drop, c.as, c.state = 0, i+1, OP_START
 			default:
+				if c.drop != 0 {
+					goto parseErr
+				}
 				if c.argBuf != nil {
 					c.argBuf = append(c.argBuf, b)
 				}
@@ -617,6 +641,9 @@ func (c *client) parse(buf []byte) error {
 		case AUSUB_ARG:
 			switch b {
 			case '\r':
+				if c.drop != 0 {
+					goto parseErr
+				}
 				c.drop = 1
 			case '\n':
 				var arg []byte
@@ -635,6 +662,9 @@ func (c *client) parse(buf []byte) error {
 				c.processAccountUnsub(arg)
 				c.drop, c.as, c.state = 0, i+1, OP_START
 			default:
+				if c.drop != 0 {
+					goto parseErr
+				}
 				if c.argBuf != nil {
 					c.argBuf = append(c.argBuf, b)
 				}
@@ -671,6 +701,9 @@ func (c *client) parse(buf []byte) error {
 		case SUB_ARG:
 			switch b {
 			case '\r':
+				if c.drop != 0 {
+					goto parseErr
+				}
 				c.drop = 1
 			case '\n':
 				var arg []byte
@@ -720,6 +753,9 @@ func (c *client) parse(buf []byte) error {
 				}
 				c.drop, c.as, c.state = 0, i+1, OP_START
 			default:
+				if c.drop != 0 {
+					goto parseErr
+				}
 				if c.argBuf != nil {
 					c.argBuf = append(c.argBuf, b)
 				}
@@ -806,6 +842,9 @@ func (c *client) parse(buf []byte) error {
 		case UNSUB_ARG:
 			switch b {
 			case '\r':
+				if c.drop != 0 {
+					goto parseErr
+				}
 				c.drop = 1
 			case '\n':
 				var arg []byte
@@ -853,6 +892,9 @@ func (c *client) parse(buf []byte) error {
 				}
 				c.drop, c.as, c.state = 0, i+1, OP_START
 			default:
+				if c.drop != 0 {
+					goto parseErr
+				}
 				if c.argBuf != nil {
 					c.argBuf = append(c.argBuf, b)
 				}
@@ -956,6 +998,9 @@ func (c *client) parse(buf []byte) error {
 		case CONNECT_ARG:
 			switch b {
 			case '\r':
+				if c.drop != 0 {
+					goto parseErr
+				}
 				c.drop = 1
 			case '\n':
 				var arg []byte
@@ -981,6 +1026,9 @@ func (c *client) parse(buf []byte) error {
 				authSet = c.awaitingAuth()
 				c.mu.Unlock()
 			default:
+				if c.drop != 0 {
+					goto parseErr
+				}
 				if c.argBuf != nil {
 					c.argBuf = append(c.argBuf, b)
 				}
@@ -1018,6 +1066,9 @@ func (c *client) parse(buf []byte) error {
 		case MSG_ARG:
 			switch b {
 			case '\r':
+				if c.drop != 0 {
+					goto parseErr
+				}
 				c.drop = 1
 			case '\n':
 				var arg []byte
@@ -1061,6 +1112,9 @@ func (c *client) parse(buf []byte) error {
 				// buffer.
 				i = c.as + c.pa.size - LEN_CR_LF
 			default:
+				if c.drop != 0 {
+					goto parseErr
+				}
 				if c.argBuf != nil {
 					c.argBuf = append(c.argBuf, b)
 				}
@@ -1097,6 +1151,9 @@ func (c *client) parse(buf []byte) error {
 		case INFO_ARG:
 			switch b {
 			case '\r':
+				if c.drop != 0 {
+					goto parseErr
+				}
 				c.drop = 1
 			case '\n':
 				var arg []byte
@@ -1114,6 +1171,9 @@ func (c *client) parse(buf []byte) error {
 				}
 				c.drop, c.as, c.state = 0, i+1, OP_START
 			default:
+				if c.drop != 0 {
+					goto parseErr
+				}
 				if c.argBuf != nil {
 					c.argBuf = append(c.argBuf, b)
 				}
@@ -1176,6 +1236,9 @@ func (c *client) parse(buf []byte) error {
 		case MINUS_ERR_ARG:
 			switch b {
 			case '\r':
+				if c.drop != 0 {
+					goto parseErr
+				}
 				c.drop = 1
 			case '\n':
 				var arg []byte
@@ -1191,6 +1254,9 @@ func (c *client) parse(buf []byte) error {
 				c.processErr(string(arg))
 				c.drop, c.as, c.state = 0, i+1, OP_START
 			default:
+				if c.drop != 0 {
+					goto parseErr
+				}
 				if c.argBuf != nil {
 					c.argBuf = append(c.argBuf, b)
 				}
